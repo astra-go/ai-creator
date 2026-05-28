@@ -1,0 +1,172 @@
+import { useState, useEffect } from 'react'
+import { ipc, listen } from '@/lib/tauri'
+import { useTaskStore } from '@/stores/taskStore'
+import type { Asset } from '@/lib/types'
+import { convertFileSrc } from '@tauri-apps/api/core'
+import { useProviderSelector, ProviderSelector } from '@/components/ProviderSelector'
+
+interface TaskCompletedEvent { task_id: string; asset_ids: string[] }
+interface TaskFailedEvent { task_id: string; error: string }
+interface TaskUpdatedEvent { task_id: string; progress?: number; message?: string }
+
+export default function LipSync() {
+  const ps = useProviderSelector()
+  const [videoPath, setVideoPath] = useState('')
+  const [audioPath, setAudioPath] = useState('')
+  const [title, setTitle] = useState('')
+  const [generating, setGenerating] = useState(false)
+  const [progress, setProgress] = useState(0)
+  const [statusMsg, setStatusMsg] = useState('')
+  const [error, setError] = useState('')
+  const [activeTaskId, setActiveTaskId] = useState<string | null>(null)
+  const [resultAsset, setResultAsset] = useState<Asset | null>(null)
+  const { addTask, updateTask } = useTaskStore()
+
+  useEffect(() => {
+    const unlistenCompleted = listen<TaskCompletedEvent>('task:completed', async (e) => {
+      if (e.payload.task_id !== activeTaskId) return
+      setGenerating(false); setStatusMsg(''); setProgress(1)
+      updateTask(e.payload.task_id, { status: 'success', progress: 1 })
+      if (e.payload.asset_ids.length > 0) {
+        const assets = await ipc<Asset[]>('list_assets', { taskId: activeTaskId })
+        if (assets[0]) setResultAsset(assets[0])
+      }
+    })
+    const unlistenFailed = listen<TaskFailedEvent>('task:failed', (e) => {
+      if (e.payload.task_id !== activeTaskId) return
+      setGenerating(false); setStatusMsg(''); setError(e.payload.error)
+      updateTask(e.payload.task_id, { status: 'failed', error_message: e.payload.error })
+    })
+    const unlistenUpdated = listen<TaskUpdatedEvent>('task:updated', (e) => {
+      if (e.payload.task_id !== activeTaskId) return
+      if (e.payload.progress != null) setProgress(e.payload.progress)
+      if (e.payload.message) setStatusMsg(e.payload.message)
+    })
+    return () => { unlistenCompleted.then(f => f()); unlistenFailed.then(f => f()); unlistenUpdated.then(f => f()) }
+  }, [activeTaskId, updateTask])
+
+  async function pickFile(type: 'video' | 'audio') {
+    try {
+      const { open } = await import('@tauri-apps/plugin-dialog')
+      const filters = type === 'video'
+        ? [{ name: 'Video', extensions: ['mp4', 'mov', 'avi', 'webm'] }]
+        : [{ name: 'Audio', extensions: ['mp3', 'wav', 'm4a', 'ogg'] }]
+      const path = await open({ filters })
+      if (typeof path === 'string') {
+        if (type === 'video') setVideoPath(path)
+        else setAudioPath(path)
+      }
+    } catch (e) { console.error(e) }
+  }
+
+  async function handleGenerate() {
+    const keyId = ps.resolvedKeyId
+    if (!keyId) { setError('请先在设置中为该服务商添加 API Key'); return }
+    if (!videoPath) { setError('请选择视频文件'); return }
+    if (!audioPath) { setError('请选择音频文件'); return }
+
+    setError(''); setResultAsset(null); setProgress(0); setGenerating(true); setStatusMsg('提交任务...')
+    try {
+      const task = await ipc<{ id: string; module: string; provider_id: string; api_key_id: string; status: string; input_params: string; retry_count: number; max_retries: number; progress: number; created_at: string }>(
+        'submit_task',
+        {
+          module: 'lipsync',
+          providerId: ps.selectedProviderId,
+          apiKeyId: keyId,
+          params: { video_path: videoPath, audio_path: audioPath, title: title || null },
+        }
+      )
+      setActiveTaskId(task.id)
+      addTask({ ...task, status: 'pending' } as Parameters<typeof addTask>[0])
+    } catch (e) { setGenerating(false); setStatusMsg(''); setError(String(e)) }
+  }
+
+  const canGenerate = videoPath.length > 0 && audioPath.length > 0
+
+  return (
+    <div className="flex flex-col h-full p-6 gap-4 max-w-2xl mx-auto w-full">
+      <h1 className="text-xl font-semibold shrink-0">AI 对口型</h1>
+
+      <div className="flex gap-3 shrink-0 flex-wrap items-end">
+        <ProviderSelector
+          providers={ps.providers} selectedProviderId={ps.selectedProviderId} onProviderChange={ps.handleProviderChange}
+          currentKeys={ps.currentKeys} selectedKeyId={ps.selectedKeyId} onKeyChange={ps.setSelectedKeyId}
+          modelSuggestions={ps.modelSuggestions} modelInput={ps.modelInput} onModelChange={ps.setModelInput}
+        />
+      </div>
+
+      <div className="space-y-3 shrink-0">
+        <FilePicker label="视频文件" value={videoPath} onPick={() => pickFile('video')} onClear={() => setVideoPath('')} />
+        <FilePicker label="音频文件（新配音）" value={audioPath} onPick={() => pickFile('audio')} onClear={() => setAudioPath('')} />
+        <div className="flex flex-col gap-1">
+          <label className="text-xs text-muted-foreground">标题（可选）</label>
+          <input type="text" value={title} onChange={e => setTitle(e.target.value)}
+            placeholder="视频标题..." className="text-sm border border-input rounded-md px-3 py-1.5 bg-background" />
+        </div>
+      </div>
+
+      <div className="flex items-center gap-2 shrink-0">
+        <button onClick={handleGenerate} disabled={generating || !canGenerate || ps.currentKeys.length === 0}
+          className="px-4 py-1.5 text-sm rounded-md bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 transition-colors">
+          {generating ? '生成中...' : '生成对口型视频'}
+        </button>
+        {error && <p className="text-xs text-destructive">{error}</p>}
+      </div>
+
+      {generating && (
+        <div className="space-y-2 shrink-0">
+          <div className="flex items-center justify-between text-xs text-muted-foreground">
+            <span>{statusMsg || '生成中...'}</span>
+            <span>{Math.round(progress * 100)}%</span>
+          </div>
+          <div className="w-full h-1.5 bg-muted rounded-full overflow-hidden">
+            <div className="h-full bg-primary rounded-full transition-all duration-500" style={{ width: `${progress * 100}%` }} />
+          </div>
+          <p className="text-xs text-muted-foreground">对口型生成通常需要 2-5 分钟</p>
+        </div>
+      )}
+
+      {resultAsset && <VideoResult asset={resultAsset} />}
+    </div>
+  )
+}
+
+function FilePicker({ label, value, onPick, onClear }: {
+  label: string; value: string; onPick: () => void; onClear: () => void
+}) {
+  return (
+    <div className="flex flex-col gap-1">
+      <label className="text-xs text-muted-foreground">{label}</label>
+      <div className="flex gap-2 items-center">
+        <input type="text" value={value} readOnly placeholder={`选择${label}...`}
+          className="flex-1 text-sm border border-input rounded-md px-3 py-1.5 bg-background text-muted-foreground" />
+        <button onClick={onPick}
+          className="text-sm px-3 py-1.5 rounded-md border border-border hover:bg-accent transition-colors shrink-0">
+          选择
+        </button>
+        {value && (
+          <button onClick={onClear} className="text-xs px-2 py-1.5 text-muted-foreground hover:text-foreground transition-colors">✕</button>
+        )}
+      </div>
+    </div>
+  )
+}
+
+function VideoResult({ asset }: { asset: Asset }) {
+  const src = convertFileSrc(asset.local_path)
+
+  function handleSave() {
+    const a = document.createElement('a'); a.href = src
+    a.download = asset.local_path.split('/').pop() ?? 'lipsync.mp4'; a.click()
+  }
+
+  return (
+    <div className="border border-border rounded-lg overflow-hidden bg-card flex-1 min-h-0">
+      <video controls src={src} className="w-full max-h-[400px]" />
+      <div className="flex items-center justify-between px-4 py-2 border-t border-border">
+        <span className="text-xs text-muted-foreground">{asset.file_size ? `${(asset.file_size / 1024 / 1024).toFixed(1)} MB` : ''}</span>
+        <button onClick={handleSave} className="text-xs px-3 py-1 rounded border border-border hover:bg-accent transition-colors">保存视频</button>
+      </div>
+    </div>
+  )
+}
